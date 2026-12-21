@@ -2610,10 +2610,14 @@ extern "C" NTSTATUS DriverEntry(
 	ColourFormat = GetStringSetting(L"ColourFormat");
 
 	//Cursor
-	hardwareCursor = EnabledQuery(L"HardwareCursorEnabled");
-	alphaCursorSupport = EnabledQuery(L"AlphaCursorSupport");
+	// Without this Windows draws the pointer into the picture, where Sunshine can't leave it out
+	hardwareCursor = EnabledQuery(L"HardwareCursorEnabled", true);
+	alphaCursorSupport = EnabledQuery(L"AlphaCursorSupport", true);
 	CursorMaxX = GetIntegerSetting(L"CursorMaxX");
 	CursorMaxY = GetIntegerSetting(L"CursorMaxY");
+	// A missing setting reads as -1, which Windows refuses as a cursor size
+	if (CursorMaxX <= 0) CursorMaxX = 128;
+	if (CursorMaxY <= 0) CursorMaxY = 128;
 
 	int xorCursorSupportLevelInt = GetIntegerSetting(L"XorCursorSupportLevel");
 	std::string xorCursorSupportLevelName;
