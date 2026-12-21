@@ -1,7 +1,7 @@
 # virtual-display-htpc
 
 A fork of [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) with small patches for a
-screen that exists only while a program needs it, used by the [HTPC suite](https://github.com/jsphgei-dot/htpc) to stream
+screen that exists only while a program needs it, used by the [HTPC suite](https://github.com/jsphgei-dot/htpc-suite) to stream
 an emulator's bottom screen to a phone from a PC with one screen. The changes are on the `htpc` branch. For anything
 else, use the original driver.
 
