@@ -49,7 +49,7 @@ Environment:
 
 
 
-#define PIPE_NAME L"\\\\.\\pipe\\MTTVirtualDisplayPipe"
+#define PIPE_NAME L"\\\\.\\pipe\\HtpcVirtualDisplayPipe"
 
 #pragma comment(lib, "xmllite.lib")
 #pragma comment(lib, "shlwapi.lib")
@@ -97,10 +97,13 @@ struct
 	AdapterOption Adapter;
 } Options;
 vector<tuple<int, int, int, int>> monitorModes;
+// htpc: the device that can show the screen, set once its adapter is ready and cleared before it goes away
+std::mutex g_ScreenMutex;
+IndirectDeviceContext* g_ScreenDevice = nullptr;
 vector< DISPLAYCONFIG_VIDEO_SIGNAL_INFO> s_KnownMonitorModes2;
 UINT numVirtualDisplays;
 wstring gpuname;
-wstring confpath = L"C:\\VirtualDisplayDriver";
+wstring confpath = L"C:\\Windows\\System32\\drivers\\UMDF\\HtpcVDD";
 bool logsEnabled = false;
 bool debugLogs = false;
 bool HDRPlus = false;
@@ -2407,14 +2410,56 @@ void HandleClient(HANDLE hPipe) {
 }
 
 
+// htpc: one client holds the screen. "SHOW <width> <height> [refresh]" plugs it in and answers SHOWN or ERROR, and it
+// stays until the client closes the pipe, which Windows also does when the client crashes
+void HoldScreen(HANDLE hPipe) {
+	wchar_t request[64] = {};
+	DWORD bytesRead = 0;
+	int width = 0, height = 0, refresh = 60;
+	bool shown = false;
+	if (ReadFile(hPipe, request, sizeof(request) - sizeof(wchar_t), &bytesRead, NULL) &&
+		swscanf_s(request, L"SHOW %d %d %d", &width, &height, &refresh) >= 2 &&
+		width >= 320 && width <= 4096 && height >= 320 && height <= 4096 && refresh >= 24 && refresh <= 240) {
+		// The adapter can still be starting right after the driver is installed or the PC wakes
+		for (int tries = 0; tries < 50 && g_Running; tries++) {
+			{
+				std::lock_guard<std::mutex> lock(g_ScreenMutex);
+				if (g_ScreenDevice) {
+					shown = g_ScreenDevice->ShowMonitor(width, height, refresh);
+					break;
+				}
+			}
+			Sleep(100);
+		}
+	}
+	const wchar_t* answer = shown ? L"SHOWN" : L"ERROR";
+	DWORD count = 0;
+	WriteFile(hPipe, answer, static_cast<DWORD>(wcslen(answer) * sizeof(wchar_t)), &count, NULL);
+	while (shown && g_Running && ReadFile(hPipe, request, sizeof(request), &count, NULL)) {
+	}
+	if (shown) {
+		std::lock_guard<std::mutex> lock(g_ScreenMutex);
+		if (g_ScreenDevice) {
+			g_ScreenDevice->HideMonitor();
+		}
+	}
+	else {
+		// Lets the client read ERROR before the pipe closes
+		FlushFileBuffers(hPipe);
+	}
+	DisconnectNamedPipe(hPipe);
+	CloseHandle(hPipe);
+}
+
 DWORD WINAPI NamedPipeServer(LPVOID lpParam) {
 	UNREFERENCED_PARAMETER(lpParam);
 
 	SECURITY_ATTRIBUTES sa;
 	sa.nLength = sizeof(SECURITY_ATTRIBUTES);
 	sa.bInheritHandle = FALSE;
-	const wchar_t* sddl = L"D:(A;;GA;;;WD)";
-	vddlog("d", "Starting pipe with parameters: D:(A;;GA;;;WD)");
+	// htpc: the system, administrators, the driver itself, and whoever is signed in at the PC
+	const wchar_t* sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;LS)(A;;GRGW;;;IU)";
+	vddlog("d", "Starting pipe for signed in users");
 	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
 		sddl, SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL)) {
 		DWORD ErrorCode = GetLastError();
@@ -2427,7 +2472,7 @@ DWORD WINAPI NamedPipeServer(LPVOID lpParam) {
 		hPipe = CreateNamedPipeW(
 			PIPE_NAME,
 			PIPE_ACCESS_DUPLEX,
-			PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+			PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
 			PIPE_UNLIMITED_INSTANCES,
 			512, 512,
 			0,
@@ -2444,7 +2489,7 @@ DWORD WINAPI NamedPipeServer(LPVOID lpParam) {
 		BOOL connected = ConnectNamedPipe(hPipe, NULL) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
 		if (connected) {
 			vddlog("p", "Client Connected");
-			HandleClient(hPipe);
+			HoldScreen(hPipe);
 		}
 		else {
 			CloseHandle(hPipe);
@@ -2474,21 +2519,10 @@ void StopNamedPipeServer() {
 		g_Running = false;
 	}
 	if (hPipeThread) {
-		HANDLE hPipe = CreateFileW(
-			PIPE_NAME,
-			GENERIC_READ | GENERIC_WRITE,
-			0,
-			NULL,
-			OPEN_EXISTING,
-			0,
-			NULL);
-
-		if (hPipe != INVALID_HANDLE_VALUE) {
-			DisconnectNamedPipe(hPipe);
-			CloseHandle(hPipe);
+		// htpc: ends whatever the thread waits on, a client that holds the screen included
+		while (WaitForSingleObject(hPipeThread, 50) == WAIT_TIMEOUT) {
+			CancelSynchronousIo(hPipeThread);
 		}
-
-		WaitForSingleObject(hPipeThread, INFINITE);
 		CloseHandle(hPipeThread);
 		hPipeThread = NULL;
 		vddlog("p", "Stopped Pipe");
@@ -2501,7 +2535,7 @@ bool initpath() {
 	DWORD dwBufferSize = sizeof(szPath);
 	LONG lResult;
 	//vddlog("i", "Reading reg: Computer\\HKEY_LOCAL_MACHINE\\SOFTWARE\\MikeTheTech\\VirtualDisplayDriver");           Remove this due to the fact, if reg key exists, this is called before reading
-	lResult = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\MikeTheTech\\VirtualDisplayDriver", 0, KEY_READ, &hKey);
+	lResult = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\HTPC\\VirtualDisplay", 0, KEY_READ, &hKey);
 	if (lResult != ERROR_SUCCESS) {
 		ostringstream oss;
 		oss << "Failed to open registry key for path. Error code: " << lResult;
@@ -3630,14 +3664,14 @@ constexpr DISPLAYCONFIG_VIDEO_SIGNAL_INFO dispinfo(UINT32 h, UINT32 v, UINT32 rn
 
 vector<BYTE> hardcodedEdid =
 {
-0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x36, 0x94, 0x37, 0x13, 0xe7, 0x1e, 0xe7, 0x1e,
+0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x22, 0x90, 0x01, 0x00, 0xe7, 0x1e, 0xe7, 0x1e,
 0x1c, 0x22, 0x01, 0x03, 0x80, 0x32, 0x1f, 0x78, 0x07, 0xee, 0x95, 0xa3, 0x54, 0x4c, 0x99, 0x26,
 0x0f, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c,
 0x45, 0x00, 0x63, 0xc8, 0x10, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x17, 0xf0, 0x0f,
 0xff, 0x37, 0x00, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfc,
-0x00, 0x56, 0x44, 0x44, 0x20, 0x62, 0x79, 0x20, 0x4d, 0x54, 0x54, 0x0a, 0x20, 0x20, 0x01, 0xc2,
+0x00, 0x48, 0x54, 0x50, 0x43, 0x20, 0x73, 0x63, 0x72, 0x65, 0x65, 0x6e, 0x0a, 0x20, 0x01, 0xc2,
 0x02, 0x03, 0x20, 0x40, 0xe6, 0x06, 0x0d, 0x01, 0xa2, 0xa2, 0x10, 0xe3, 0x05, 0xd8, 0x00, 0x67,
 0xd8, 0x5d, 0xc4, 0x01, 0x6e, 0x80, 0x00, 0x68, 0x03, 0x0c, 0x00, 0x00, 0x00, 0x30, 0x00, 0x0b,
 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -3654,10 +3688,11 @@ void modifyEdid(vector<BYTE>& edid) {
 		return;
 	}
 
-	edid[8] = 0x36;
-	edid[9] = 0x94;
-	edid[10] = 0x37;
-	edid[11] = 0x13;
+	// htpc: HTP0001, so Windows never mixes it up with the original driver's screen
+	edid[8] = 0x22;
+	edid[9] = 0x90;
+	edid[10] = 0x01;
+	edid[11] = 0x00;
 }
 
 
@@ -3801,6 +3836,12 @@ IndirectDeviceContext::IndirectDeviceContext(_In_ WDFDEVICE WdfDevice) :
 
 IndirectDeviceContext::~IndirectDeviceContext()
 {
+	{
+		std::lock_guard<std::mutex> lock(g_ScreenMutex);
+		if (g_ScreenDevice == this) {
+			g_ScreenDevice = nullptr;
+		}
+	}
 	ProcessorList processors;
 	{
 		std::lock_guard<std::mutex> lock(m_ProcessingThreadsMutex);
@@ -3845,7 +3886,7 @@ void IndirectDeviceContext::InitAdapter()
 	}
 
 	// Declare basic feature support for the adapter (required)
-	AdapterCaps.MaxMonitorsSupported = numVirtualDisplays;
+	AdapterCaps.MaxMonitorsSupported = 1; // htpc: only ever one screen
 	AdapterCaps.EndPointDiagnostics.Size = sizeof(AdapterCaps.EndPointDiagnostics);
 	AdapterCaps.EndPointDiagnostics.GammaSupport = IDDCX_FEATURE_IMPLEMENTATION_NONE;
 	AdapterCaps.EndPointDiagnostics.TransmissionType = IDDCX_TRANSMISSION_TYPE_WIRED_OTHER;
@@ -3913,8 +3954,25 @@ void IndirectDeviceContext::FinishInit()
 {
 	Options.Adapter.apply(m_Adapter);
 	vddlog("i", "Applied Adapter configs.");
-	for (unsigned int i = 0; i < numVirtualDisplays; i++) {
-		CreateMonitor(i);
+	// htpc: no screen until a client asks for one
+	std::lock_guard<std::mutex> lock(g_ScreenMutex);
+	g_ScreenDevice = this;
+}
+
+bool IndirectDeviceContext::ShowMonitor(int width, int height, int refresh)
+{
+	HideMonitor();
+	SetMonitorModes({ { width, height, refresh, 1 } });
+	CreateMonitor(0);
+	return m_Monitor != nullptr;
+}
+
+void IndirectDeviceContext::HideMonitor()
+{
+	const IDDCX_MONITOR monitor = m_Monitor;
+	m_Monitor = nullptr;
+	if (monitor && !NT_SUCCESS(IddCxMonitorDeparture(monitor))) {
+		vddlog("e", "Windows did not take the virtual screen away.");
 	}
 }
 

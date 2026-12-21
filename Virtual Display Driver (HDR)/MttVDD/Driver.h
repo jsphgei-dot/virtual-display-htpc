@@ -129,6 +129,10 @@ namespace Microsoft
 
             void CreateMonitor(unsigned int index);
 
+            // htpc: the one virtual screen, plugged in at a size and unplugged again
+            bool ShowMonitor(int width, int height, int refresh);
+            void HideMonitor();
+
             NTSTATUS AssignSwapChain(IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
             void UnassignSwapChain(IDDCX_MONITOR Monitor);
 

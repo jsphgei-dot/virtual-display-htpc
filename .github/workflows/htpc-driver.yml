@@ -1,0 +1,137 @@
+---
+name: htpc driver
+
+# Builds the driver, signs it with a certificate made for this one build, and destroys the private key before anything
+# is uploaded. A run by hand with a tag also publishes the package as a release
+
+on:
+  push:
+    branches: [htpc]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish, like 26.12.3-htpc1. Leave it empty to only build
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  UMDF_VERSION: '2.25'
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57  # v3.0.0
+        with:
+          msbuild-architecture: x64
+
+      - name: Install the Windows SDK and WDK
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = Join-Path $env:RUNNER_TEMP 'winsdksetup.exe'
+          $wdk = Join-Path $env:RUNNER_TEMP 'wdksetup.exe'
+          Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?linkid=2382519' -OutFile $sdk
+          Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2388152' -OutFile $wdk
+          foreach ($installer in $sdk, $wdk) {
+            $signature = Get-AuthenticodeSignature -FilePath $installer
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation') {
+              throw "Invalid Microsoft installer signature: $installer"
+            }
+            $process = Start-Process -FilePath $installer -ArgumentList '/quiet', '/norestart' -Wait -PassThru
+            if ($process.ExitCode -notin 0, 3010) { throw "Installer returned $($process.ExitCode): $installer" }
+          }
+
+      - name: Build the driver
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kits = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -Name KitsRoot10).KitsRoot10
+          $sdk = Get-ChildItem (Join-Path $kits 'Include') -Directory |
+            Where-Object { (Test-Path "$($_.FullName)\um\Windows.h") -and (Test-Path "$($_.FullName)\um\iddcx\1.11\IddCx.h") } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (-not $sdk) { throw 'No SDK with the IddCx 1.11 headers' }
+          "WINDOWS_SDK_DIR=$kits" >> $env:GITHUB_ENV
+          "SDK_VERSION=$($sdk.Name)" >> $env:GITHUB_ENV
+          $now = [DateTime]::UtcNow
+          $version = '{0}.{1}.{2}.{3}' -f ($now.Year % 100), $now.Month, $now.Day, $env:GITHUB_RUN_NUMBER
+          $date = $now.ToString('MM/dd/yyyy', [Globalization.CultureInfo]::InvariantCulture)
+          "DRIVER_VERSION=$version" >> $env:GITHUB_ENV
+          "DRIVER_DATE=$date" >> $env:GITHUB_ENV
+          msbuild 'Virtual Display Driver (HDR)/MttVDD.sln' /m /t:Build /p:Configuration=Release /p:Platform=x64 `
+            /p:WindowsSdkDir="$kits" /p:WindowsTargetPlatformVersion="$($sdk.Name)" /p:UMDF_VERSION_MINOR=25 `
+            /p:VddDriverVersion="$version" /p:VddDriverDate="$date" /p:EnableInfVerif=false /p:RunApiValidator=false /verbosity:minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Package and sign
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tools = Join-Path $env:WINDOWS_SDK_DIR "bin\$env:SDK_VERSION"
+          $package = New-Item -ItemType Directory 'package\htpc-virtual-display'
+          Copy-Item 'Virtual Display Driver (HDR)\x64\Release\MttVDD\MttVDD.dll' "$package\HtpcVDD.dll"
+          Copy-Item 'htpc\HtpcVDD.inf', 'LICENSE' $package
+          & "$tools\x64\stampinf.exe" -f "$package\HtpcVDD.inf" -d $env:DRIVER_DATE -v $env:DRIVER_VERSION -a amd64
+
+          # Only signs code, can't issue other certificates, and its key can't leave this machine
+          $certificate = New-SelfSignedCertificate -Type CodeSigningCert -CertStoreLocation Cert:\CurrentUser\My `
+            -Subject "CN=HTPC virtual screen $env:DRIVER_VERSION" -KeyExportPolicy NonExportable -KeyAlgorithm RSA -KeyLength 3072 `
+            -HashAlgorithm SHA256 -KeyUsage DigitalSignature -NotAfter (Get-Date).AddYears(15) `
+            -TextExtension '2.5.29.19={critical}{text}ca=false'
+          try {
+            $sign = @('sign', '/fd', 'sha256', '/sha1', $certificate.Thumbprint, '/tr', 'http://timestamp.digicert.com', '/td', 'sha256')
+            & "$tools\x64\signtool.exe" @sign "$package\HtpcVDD.dll"
+            & "$tools\x86\inf2cat.exe" "/driver:$package" /os:10_X64 /uselocaltime
+            & "$tools\x64\signtool.exe" @sign "$package\HtpcVDD.cat"
+            Export-Certificate -Cert $certificate -FilePath "$package\HtpcVDD.cer" | Out-Null
+          } finally {
+            Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)" -DeleteKey
+          }
+          if (Test-Path "Cert:\CurrentUser\My\$($certificate.Thumbprint)") { throw 'The signing key is still here' }
+
+          # The files must be the ones this certificate signed
+          foreach ($file in 'HtpcVDD.dll', 'HtpcVDD.cat') {
+            $signer = (Get-AuthenticodeSignature "$package\$file").SignerCertificate
+            if ($signer.Thumbprint -ne $certificate.Thumbprint) { throw "$file isn't signed by this build" }
+          }
+          Get-Content "$package\HtpcVDD.inf" | Select-String 'DriverVer|UmdfLibraryVersion|Root\\'
+          Compress-Archive -Path $package -DestinationPath 'virtual-display-htpc-x64.zip'
+          $hash = (Get-FileHash 'virtual-display-htpc-x64.zip').Hash.ToLower()
+          "SHA-256 ``$hash``, certificate ``$($certificate.Thumbprint)``" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: virtual-display-htpc-x64
+          path: virtual-display-htpc-x64.zip
+          if-no-files-found: error
+
+  release:
+    if: inputs.tag != ''
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: virtual-display-htpc-x64
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          hash=$(sha256sum virtual-display-htpc-x64.zip | cut -d' ' -f1)
+          gh release create "$TAG" virtual-display-htpc-x64.zip --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "virtual-display-htpc $TAG" \
+            --notes "Built from $GITHUB_SHA by run $GITHUB_RUN_ID. SHA-256 \`$hash\`. Signed with a certificate made for this build only, whose private key was destroyed right after signing."

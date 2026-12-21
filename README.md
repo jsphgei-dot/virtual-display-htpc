@@ -1,3 +1,32 @@
+# virtual-display-htpc
+
+A fork of [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) with small patches for a
+screen that exists only while a program needs it, used by the [HTPC suite](https://github.com/jsphgei-dot/htpc) to stream
+an emulator's bottom screen to a phone from a PC with one screen. The changes are on the `htpc` branch. For anything
+else, use the original driver.
+
+## Changes from Virtual Display Driver
+
+* **No screen until a program asks:** installing the driver adds no screen.
+* **The screen goes away by itself:** a program connects to `\\.\pipe\HtpcVirtualDisplayPipe` and sends
+  `SHOW <width> <height> [refresh]` as UTF-16 text. The driver answers `SHOWN` or `ERROR`. The screen has that one size and
+  stays until the program closes the connection, which Windows also does when the program crashes.
+* **No administrator rights to show it:** only installing needs them. The pipe takes programs of people signed in to the
+  PC, and nothing over the network.
+* **Beside the original:** it has its own names (`HtpcVDD`, `Root\HtpcVDD`, screen `HTP0001`), so both can be installed.
+* The original's other pipe commands are left out.
+
+## Signing
+
+Each build is signed with a new certificate that is made in the build (`.github/workflows/htpc-driver.yml`), can only sign
+code, and loses its private key right after signing. A PC that trusts `HtpcVDD.cer` trusts that one build and nothing
+else. Windows needs that certificate in the computer's **Trusted Root Certification Authorities** and **Trusted
+Publishers** before it takes the driver. Remove it from both when you remove the driver.
+
+this code was made using ai assistance
+
+---
+
 # <img src="https://github.com/user-attachments/assets/22ff37ba-a8ea-4b65-b7b2-e7fcb09d858b" width="32" height="32" alt=""> Virtual Display Driver
 
 **Add a monitor to Windows without plugging one in.**
